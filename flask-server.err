@@ -1,0 +1,51 @@
+{% macro render_input(name, label, value='', type='text', errors=None, required=False) %}
+    {% set field_error = errors.get(name) if errors else None %}
+    <div class="form-field">
+        <label for="{{ name }}">{{ label }}</label>
+        <input
+            id="{{ name }}"
+            name="{{ name }}"
+            type="{{ type }}"
+            value="{{ value }}"
+            class="input{% if field_error %} is-invalid{% endif %}"
+            {% if required %}required{% endif %}
+        >
+        {% if field_error %}
+            <div class="field-error">{{ field_error }}</div>
+        {% endif %}
+    </div>
+{% endmacro %}
+
+{% macro render_select(name, label, options, selected_value='', errors=None) %}
+    {% set field_error = errors.get(name) if errors else None %}
+    <div class="form-field">
+        <label for="{{ name }}">{{ label }}</label>
+        <select id="{{ name }}" name="{{ name }}" class="input{% if field_error %} is-invalid{% endif %}">
+            <option value="">Без роли</option>
+            {% for option in options %}
+                <option value="{{ option.id }}" {% if selected_value|string == option.id|string %}selected{% endif %}>
+                    {{ option.name }}
+                </option>
+            {% endfor %}
+        </select>
+        {% if field_error %}
+            <div class="field-error">{{ field_error }}</div>
+        {% endif %}
+    </div>
+{% endmacro %}
+
+{% macro render_user_form(form_data, errors, roles, is_create=True, submit_label='Сохранить') %}
+    {% if is_create %}
+        {{ render_input('login', 'Логин', form_data.login, errors=errors, required=True) }}
+        {{ render_input('password', 'Пароль', '', type='password', errors=errors, required=True) }}
+    {% endif %}
+    {{ render_input('last_name', 'Фамилия', form_data.last_name, errors=errors, required=True) }}
+    {{ render_input('first_name', 'Имя', form_data.first_name, errors=errors, required=True) }}
+    {{ render_input('middle_name', 'Отчество', form_data.middle_name, errors=errors) }}
+    {{ render_select('role_id', 'Роль', roles, selected_value=form_data.role_id, errors=errors) }}
+
+    <div class="form-actions">
+        <button class="button" type="submit">{{ submit_label }}</button>
+        <a class="button ghost" href="{{ url_for('index') }}">Отмена</a>
+    </div>
+{% endmacro %}

@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% from "_form_macros.html" import render_input %}
+
+{% block title %}Вход{% endblock %}
+
+{% block content %}
+    <section class="panel auth-panel">
+        <h1>Вход в систему</h1>
+        <form method="post" novalidate>
+            {{ render_input('login', 'Логин', login_value, errors=errors, required=True) }}
+            {{ render_input('password', 'Пароль', '', type='password', errors=errors, required=True) }}
+            <div class="form-actions">
+                <button class="button" type="submit">Войти</button>
+            </div>
+        </form>
+    </section>
+{% endblock %}

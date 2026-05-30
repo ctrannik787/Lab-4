@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Управление пользователями{% endblock %}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+    <header class="site-header">
+        <div class="container nav-shell">
+            <a class="brand" href="{{ url_for('index') }}">Управление учётными записями</a>
+            <nav class="nav-links">
+                {% if g.user %}
+                    <span class="nav-user">{{ g.user|full_name }}{% if g.user.role_name %} · {{ g.user.role_name }}{% endif %}</span>
+                    <a href="{{ url_for('change_password') }}">Изменить пароль</a>
+                    <form method="post" action="{{ url_for('logout') }}">
+                        <button class="button ghost" type="submit">Выйти</button>
+                    </form>
+                {% else %}
+                    <a href="{{ url_for('login') }}">Войти</a>
+                {% endif %}
+            </nav>
+        </div>
+    </header>
+
+    <main class="container page">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                <div class="flash-stack">
+                    {% for category, message in messages %}
+                        <div class="flash flash-{{ category }}">{{ message }}</div>
+                    {% endfor %}
+                </div>
+            {% endif %}
+        {% endwith %}
+
+        {% block content %}{% endblock %}
+    </main>
+
+    <footer class="site-footer">
+        <div class="container">
+            <small>&copy; Борисов Михаил Александрович 241-3211</small>
+        </div>
+    </footer>
+
+    {% block scripts %}{% endblock %}
+</body>
+</html>

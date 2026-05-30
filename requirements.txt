@@ -1,0 +1,474 @@
+import re
+import sqlite3
+from datetime import datetime
+from functools import wraps
+from pathlib import Path
+
+from flask import Flask, flash, g, redirect, render_template, request, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
+
+
+BASE_DIR = Path(__file__).resolve().parent
+DATABASE = BASE_DIR / "instance" / "users.db"
+
+LOGIN_RE = re.compile(r"^[A-Za-z0-9]{5,}$")
+PASSWORD_ALLOWED_RE = re.compile(
+    r"^[A-Za-zА-Яа-яЁё0-9äöüßÄÖÜ~!?@#$%^&*_\-+\(\)\[\]\{\}><\/\\|\"'.,:;]+$"
+)
+
+
+app = Flask(__name__)
+app.config["SECRET_KEY"] = "dev-secret-key-change-me"
+app.config["DATABASE"] = DATABASE
+
+
+def get_db():
+    if "db" not in g:
+        DATABASE.parent.mkdir(parents=True, exist_ok=True)
+        g.db = sqlite3.connect(app.config["DATABASE"])
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_error):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
+def init_db():
+    db = get_db()
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS roles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            description TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            login TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            last_name TEXT,
+            first_name TEXT NOT NULL,
+            middle_name TEXT,
+            role_id INTEGER,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE SET NULL
+        );
+        """
+    )
+
+    roles_count = db.execute("SELECT COUNT(*) FROM roles").fetchone()[0]
+    if roles_count == 0:
+        db.executemany(
+            "INSERT INTO roles (name, description) VALUES (?, ?)",
+            [
+                ("Администратор", "Полный доступ к управлению пользователями"),
+                ("Пользователь", "Базовая пользовательская роль"),
+            ],
+        )
+
+    admin_exists = db.execute("SELECT id FROM users WHERE login = ?", ("admin1",)).fetchone()
+    if admin_exists is None:
+        role_id = db.execute("SELECT id FROM roles WHERE name = ?", ("Администратор",)).fetchone()[0]
+        db.execute(
+            """
+            INSERT INTO users (login, password_hash, last_name, first_name, middle_name, role_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "admin1",
+                generate_password_hash("Admin123!"),
+                "Системный",
+                "Администратор",
+                "",
+                role_id,
+            ),
+        )
+    db.commit()
+
+
+@app.before_request
+def load_current_user():
+    init_db()
+    user_id = session.get("user_id")
+    g.user = None
+    if user_id is not None:
+        g.user = get_db().execute(
+            """
+            SELECT users.*, roles.name AS role_name
+            FROM users
+            LEFT JOIN roles ON roles.id = users.role_id
+            WHERE users.id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped_view(**kwargs):
+        if g.user is None:
+            flash("Для доступа к этой странице необходимо войти в систему.", "warning")
+            return redirect(url_for("login", next=request.path))
+        return view(**kwargs)
+
+    return wrapped_view
+
+
+def get_roles():
+    return get_db().execute("SELECT id, name, description FROM roles ORDER BY name").fetchall()
+
+
+def get_user_or_404(user_id):
+    user = get_db().execute(
+        """
+        SELECT users.*, roles.name AS role_name
+        FROM users
+        LEFT JOIN roles ON roles.id = users.role_id
+        WHERE users.id = ?
+        """,
+        (user_id,),
+    ).fetchone()
+    if user is None:
+        return None
+    return user
+
+
+def build_full_name(user):
+    parts = [user["last_name"], user["first_name"], user["middle_name"]]
+    return " ".join(part for part in parts if part)
+
+
+def validate_login(login):
+    if not login:
+        return "Поле не может быть пустым."
+    if not LOGIN_RE.fullmatch(login):
+        return "Логин должен содержать только латинские буквы и цифры и иметь длину не менее 5 символов."
+    return None
+
+
+def validate_password(password):
+    if not password:
+        return "Поле не может быть пустым."
+    if len(password) < 8:
+        return "Пароль должен содержать не менее 8 символов."
+    if len(password) > 128:
+        return "Пароль должен содержать не более 128 символов."
+    if any(char.isspace() for char in password):
+        return "Пароль не должен содержать пробелы."
+    if not any(char.islower() for char in password):
+        return "Пароль должен содержать хотя бы одну строчную букву."
+    if not any(char.isupper() for char in password):
+        return "Пароль должен содержать хотя бы одну заглавную букву."
+    if not any(char.isdigit() for char in password):
+        return "Пароль должен содержать хотя бы одну цифру."
+    if not PASSWORD_ALLOWED_RE.fullmatch(password):
+        return "Пароль содержит недопустимые символы."
+    return None
+
+
+def validate_user_form(form, is_create=True):
+    errors = {}
+    data = {
+        "login": form.get("login", "").strip(),
+        "password": form.get("password", ""),
+        "last_name": form.get("last_name", "").strip(),
+        "first_name": form.get("first_name", "").strip(),
+        "middle_name": form.get("middle_name", "").strip(),
+        "role_id": form.get("role_id", "").strip(),
+    }
+
+    if is_create:
+        login_error = validate_login(data["login"])
+        if login_error:
+            errors["login"] = login_error
+
+        password_error = validate_password(data["password"])
+        if password_error:
+            errors["password"] = password_error
+
+    if not data["last_name"]:
+        errors["last_name"] = "Поле не может быть пустым."
+
+    if not data["first_name"]:
+        errors["first_name"] = "Поле не может быть пустым."
+
+    if data["role_id"]:
+        try:
+            data["role_id"] = int(data["role_id"])
+        except ValueError:
+            errors["role_id"] = "Выберите корректную роль."
+        else:
+            role_exists = get_db().execute(
+                "SELECT 1 FROM roles WHERE id = ?",
+                (data["role_id"],),
+            ).fetchone()
+            if role_exists is None:
+                errors["role_id"] = "Выберите корректную роль."
+    else:
+        data["role_id"] = None
+
+    return data, errors
+
+
+@app.template_filter("full_name")
+def full_name_filter(user):
+    return build_full_name(user)
+
+
+@app.route("/")
+def index():
+    users = get_db().execute(
+        """
+        SELECT users.id, users.last_name, users.first_name, users.middle_name, roles.name AS role_name
+        FROM users
+        LEFT JOIN roles ON roles.id = users.role_id
+        ORDER BY users.id
+        """
+    ).fetchall()
+    return render_template("index.html", users=users)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if g.user is not None:
+        return redirect(url_for("index"))
+
+    errors = {}
+    login_value = ""
+    if request.method == "POST":
+        login_value = request.form.get("login", "").strip()
+        password = request.form.get("password", "")
+
+        if not login_value:
+            errors["login"] = "Поле не может быть пустым."
+        if not password:
+            errors["password"] = "Поле не может быть пустым."
+
+        user = None
+        if not errors:
+            user = get_db().execute(
+                """
+                SELECT users.*, roles.name AS role_name
+                FROM users
+                LEFT JOIN roles ON roles.id = users.role_id
+                WHERE users.login = ?
+                """,
+                (login_value,),
+            ).fetchone()
+            if user is None or not check_password_hash(user["password_hash"], password):
+                flash("Неверный логин или пароль.", "danger")
+                errors["login"] = "Проверьте введённые данные."
+                errors["password"] = "Проверьте введённые данные."
+
+        if not errors and user is not None:
+            session.clear()
+            session["user_id"] = user["id"]
+            flash("Вы успешно вошли в систему.", "success")
+            next_url = request.args.get("next")
+            if not next_url or not next_url.startswith("/"):
+                next_url = url_for("index")
+            return redirect(next_url)
+
+    return render_template("login.html", errors=errors, login_value=login_value)
+
+
+@app.route("/logout", methods=["POST"])
+@login_required
+def logout():
+    session.clear()
+    flash("Вы вышли из системы.", "info")
+    return redirect(url_for("index"))
+
+
+@app.route("/users/<int:user_id>")
+def user_detail(user_id):
+    user = get_user_or_404(user_id)
+    if user is None:
+        flash("Пользователь не найден.", "danger")
+        return redirect(url_for("index"))
+    return render_template("user_detail.html", user=user)
+
+
+@app.route("/users/create", methods=["GET", "POST"])
+@login_required
+def create_user():
+    roles = get_roles()
+    form_data = {
+        "login": "",
+        "password": "",
+        "last_name": "",
+        "first_name": "",
+        "middle_name": "",
+        "role_id": "",
+    }
+    errors = {}
+
+    if request.method == "POST":
+        form_data, errors = validate_user_form(request.form, is_create=True)
+        if not errors:
+            try:
+                get_db().execute(
+                    """
+                    INSERT INTO users (login, password_hash, last_name, first_name, middle_name, role_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        form_data["login"],
+                        generate_password_hash(form_data["password"]),
+                        form_data["last_name"],
+                        form_data["first_name"],
+                        form_data["middle_name"],
+                        form_data["role_id"],
+                    ),
+                )
+                get_db().commit()
+            except sqlite3.IntegrityError:
+                errors["login"] = "Пользователь с таким логином уже существует."
+                flash("Не удалось создать пользователя. Проверьте введённые данные.", "danger")
+            except sqlite3.Error:
+                flash("Не удалось создать пользователя из-за ошибки базы данных.", "danger")
+            else:
+                flash("Пользователь успешно создан.", "success")
+                return redirect(url_for("index"))
+        else:
+            flash("Форма содержит ошибки. Исправьте поля и повторите попытку.", "danger")
+
+    return render_template(
+        "user_form.html",
+        title="Создание пользователя",
+        submit_label="Сохранить",
+        roles=roles,
+        form_data=form_data,
+        errors=errors,
+        is_create=True,
+    )
+
+
+@app.route("/users/<int:user_id>/edit", methods=["GET", "POST"])
+@login_required
+def edit_user(user_id):
+    user = get_user_or_404(user_id)
+    if user is None:
+        flash("Пользователь не найден.", "danger")
+        return redirect(url_for("index"))
+
+    roles = get_roles()
+    form_data = {
+        "last_name": user["last_name"] or "",
+        "first_name": user["first_name"] or "",
+        "middle_name": user["middle_name"] or "",
+        "role_id": str(user["role_id"] or ""),
+    }
+    errors = {}
+
+    if request.method == "POST":
+        form_data, errors = validate_user_form(request.form, is_create=False)
+        if not errors:
+            try:
+                get_db().execute(
+                    """
+                    UPDATE users
+                    SET last_name = ?, first_name = ?, middle_name = ?, role_id = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        form_data["last_name"],
+                        form_data["first_name"],
+                        form_data["middle_name"],
+                        form_data["role_id"],
+                        user_id,
+                    ),
+                )
+                get_db().commit()
+            except sqlite3.Error:
+                flash("Не удалось обновить пользователя из-за ошибки базы данных.", "danger")
+            else:
+                flash("Данные пользователя успешно обновлены.", "success")
+                return redirect(url_for("index"))
+        else:
+            flash("Форма содержит ошибки. Исправьте поля и повторите попытку.", "danger")
+
+    return render_template(
+        "user_form.html",
+        title="Редактирование пользователя",
+        submit_label="Сохранить",
+        roles=roles,
+        form_data=form_data,
+        errors=errors,
+        is_create=False,
+    )
+
+
+@app.route("/users/<int:user_id>/delete", methods=["POST"])
+@login_required
+def delete_user(user_id):
+    user = get_user_or_404(user_id)
+    if user is None:
+        flash("Пользователь не найден.", "danger")
+        return redirect(url_for("index"))
+
+    try:
+        get_db().execute("DELETE FROM users WHERE id = ?", (user_id,))
+        get_db().commit()
+    except sqlite3.Error:
+        flash("Не удалось удалить пользователя.", "danger")
+    else:
+        flash(f"Пользователь {build_full_name(user)} удалён.", "success")
+    return redirect(url_for("index"))
+
+
+@app.route("/change-password", methods=["GET", "POST"])
+@login_required
+def change_password():
+    errors = {}
+
+    if request.method == "POST":
+        old_password = request.form.get("old_password", "")
+        new_password = request.form.get("new_password", "")
+        new_password_repeat = request.form.get("new_password_repeat", "")
+
+        if not old_password:
+            errors["old_password"] = "Поле не может быть пустым."
+        elif not check_password_hash(g.user["password_hash"], old_password):
+            errors["old_password"] = "Старый пароль введён неверно."
+
+        new_password_error = validate_password(new_password)
+        if new_password_error:
+            errors["new_password"] = new_password_error
+
+        if not new_password_repeat:
+            errors["new_password_repeat"] = "Поле не может быть пустым."
+        elif new_password != new_password_repeat:
+            errors["new_password_repeat"] = "Пароли не совпадают."
+
+        if not errors:
+            try:
+                get_db().execute(
+                    "UPDATE users SET password_hash = ? WHERE id = ?",
+                    (generate_password_hash(new_password), g.user["id"]),
+                )
+                get_db().commit()
+            except sqlite3.Error:
+                flash("Не удалось изменить пароль из-за ошибки базы данных.", "danger")
+            else:
+                flash("Пароль успешно изменён.", "success")
+                return redirect(url_for("index"))
+        else:
+            flash("Не удалось изменить пароль. Исправьте ошибки формы.", "danger")
+
+    return render_template("change_password.html", errors=errors)
+
+
+@app.context_processor
+def inject_now():
+    return {"current_year": datetime.now().year}
+
+
+if __name__ == "__main__":
+    app.run(debug=True)

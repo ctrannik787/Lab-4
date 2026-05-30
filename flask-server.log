@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% from "_form_macros.html" import render_user_form %}
+
+{% block title %}{{ title }}{% endblock %}
+
+{% block content %}
+    <section class="panel form-panel">
+        <h1>{{ title }}</h1>
+        <form method="post" novalidate>
+            {{ render_user_form(form_data, errors, roles, is_create=is_create, submit_label=submit_label) }}
+        </form>
+    </section>
+{% endblock %}
